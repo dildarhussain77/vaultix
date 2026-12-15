@@ -2,10 +2,17 @@
  * Web Crypto API Utility for Vaultix
  * Implements Zero-Knowledge envelope encryption.
  */
+import { generateMnemonic } from '@scure/bip39';
+import { wordlist as bip39English } from '@scure/bip39/wordlists/english.js';
 
 // --- Constants ---
-const PBKDF2_ITERATIONS_MP = 300000;
+/** PBKDF2-SHA256 iterations for new master-password keys (OWASP 2023 recommendation). */
+export const PBKDF2_ITERATIONS_MP = 600_000;
+/** Iterations used by vaults created before the upgrade; such rows are re-wrapped on unlock. */
+export const LEGACY_PBKDF2_ITERATIONS_MP = 300_000;
 const PBKDF2_ITERATIONS_RP = 100000;
+/** 128 bits of entropy = 12 BIP39 words. */
+const RECOVERY_PHRASE_ENTROPY_BITS = 128;
 const AES_GCM_TAG_LENGTH = 128;
 const SALT_LENGTH = 16;
 const IV_LENGTH = 12;
@@ -75,14 +82,21 @@ async function getRawKeyMaterial(passwordOrPhrase: string): Promise<CryptoKey> {
   );
 }
 
-/** Derives an AES-KW (Key Wrap) key from a password using PBKDF2 */
-export async function deriveKeyFromPassword(password: string, salt: Uint8Array): Promise<CryptoKey> {
+/**
+ * Derives an AES-KW (Key Wrap) key from a password using PBKDF2.
+ * `iterations` must match the value the key row was created with (see `kdf_iterations`).
+ */
+export async function deriveKeyFromPassword(
+  password: string,
+  salt: Uint8Array,
+  iterations: number = PBKDF2_ITERATIONS_MP,
+): Promise<CryptoKey> {
   const keyMaterial = await getRawKeyMaterial(password);
   return await getCrypto().subtle.deriveKey(
     {
       name: 'PBKDF2',
       salt: salt as any,
-      iterations: PBKDF2_ITERATIONS_MP,
+      iterations,
       hash: 'SHA-256',
     },
     keyMaterial,
@@ -124,8 +138,18 @@ export async function wrapDataKey(dataKey: CryptoKey, kek: CryptoKey): Promise<{
   return { wrappedKeyBase64: bufferToBase64(wrappedKey) };
 }
 
-/** Unwraps (decrypts) the Data Key using a derived Key Encryption Key (KEK) */
-export async function unwrapDataKey(wrappedKeyBase64: string, kek: CryptoKey): Promise<CryptoKey> {
+/**
+ * Unwraps (decrypts) the Data Key using a derived Key Encryption Key (KEK).
+ *
+ * The key is NON-extractable by default, so code running in the page (e.g. an XSS)
+ * cannot export the raw key bytes. Pass `extractable: true` only for the short-lived
+ * copy needed to re-wrap the key (password reset, new recovery phrase), and discard it.
+ */
+export async function unwrapDataKey(
+  wrappedKeyBase64: string,
+  kek: CryptoKey,
+  { extractable = false }: { extractable?: boolean } = {},
+): Promise<CryptoKey> {
   const wrappedKey = base64ToBuffer(wrappedKeyBase64);
   return await getCrypto().subtle.unwrapKey(
     'raw',
@@ -133,7 +157,7 @@ export async function unwrapDataKey(wrappedKeyBase64: string, kek: CryptoKey): P
     kek,
     { name: 'AES-KW' },
     { name: 'AES-GCM', length: 256 },
-    true,
+    extractable,
     ['encrypt', 'decrypt']
   );
 }
@@ -180,37 +204,18 @@ export async function decryptData(cipherTextBase64: string, ivBase64: string, da
   return JSON.parse(decryptedText);
 }
 
-/** Generates a 12-word recovery phrase (basic version) */
+/**
+ * Generates a 12-word recovery phrase from the standard BIP39 English wordlist
+ * (2,048 words, 128 bits of entropy from the CSPRNG).
+ */
 export function generateRecoveryPhrase(): string {
-  // In a real app, use a standard BIP39 wordlist. For this, we'll use a subset or random words.
-  // We'll just generate strong random bytes and encode them for simplicity in this MVP, 
-  // but let's provide a mock wordlist for actual "words".
-  const wordlist = [
-    "apple", "abandon", "ability", "absurd", "abuse", "access", "accident", "account",
-    "accuse", "achieve", "acid", "acoustic", "acquire", "action", "active", "actual",
-    "adapt", "add", "addict", "address", "adjust", "admit", "adult", "advance",
-    "advice", "aerobic", "affair", "afford", "afraid", "again", "age", "agent",
-    "agree", "ahead", "aim", "air", "airport", "aisle", "alarm", "album",
-    "alcohol", "alert", "alien", "all", "alley", "allow", "almost", "alone",
-    "alpha", "already", "also", "alter", "always", "amateur", "amazing", "among",
-    "amount", "amused", "analyst", "anchor", "ancient", "anger", "angle", "angry",
-    "animal", "ankle", "announce", "annual", "another", "answer", "antenna", "antique",
-    "anxiety", "any", "apart", "apology", "appear", "apple", "approve", "april",
-    "arch", "arctic", "area", "arena", "argue", "arm", "armed", "armor",
-    "army", "around", "arrange", "arrest", "arrive", "arrow", "art", "artefact",
-    "artist", "artwork", "ask", "aspect", "assault", "asset", "assist", "assume",
-    "asthma", "athlete", "atom", "attack", "attend", "attitude", "attract", "auction",
-    "audit", "august", "aunt", "author", "auto", "autumn", "average", "avocado",
-    "avoid", "awake", "aware", "away", "awesome", "awful", "awkward", "axis",
-    "baby", "bachelor", "bacon", "badge", "bag", "balance", "balcony", "ball"
-  ];
-  const phrase = [];
-  const randomValues = new Uint32Array(12);
-  getCrypto().getRandomValues(randomValues);
-  
-  for (let i = 0; i < 12; i++) {
-    phrase.push(wordlist[randomValues[i] % wordlist.length]);
-  }
-  
-  return phrase.join(' ');
+  return generateMnemonic(bip39English, RECOVERY_PHRASE_ENTROPY_BITS);
+}
+
+/**
+ * Canonical form of a typed or pasted recovery phrase: lowercase words separated by
+ * single spaces. Apply it when the phrase is submitted, never on each keystroke.
+ */
+export function normalizeRecoveryPhrase(input: string): string {
+  return input.trim().toLowerCase().split(/\s+/).filter(Boolean).join(' ');
 }

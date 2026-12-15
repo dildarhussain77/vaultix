@@ -12,6 +12,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@scure/bip39": "^2.5.0",
     "@supabase/supabase-js": "^2.113.0",
     "idb-keyval": "^6.3.0",
     "lucide-react": "^1.39.0",

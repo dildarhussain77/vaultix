@@ -66,14 +66,32 @@ export function detectDeviceInfo(): {
 }
 
 /**
- * Registers or updates the current device in Supabase.
+ * Reads the Supabase session id (`session_id` claim) from an access token. The token is
+ * only decoded, not verified: it is our own session and the id is just a lookup key
+ * the server checks itself.
  */
-export async function registerCurrentDevice(userId: string): Promise<void> {
+export function sessionIdFromAccessToken(accessToken: string | undefined | null): string | null {
+  try {
+    const payload = accessToken?.split('.')[1];
+    if (!payload) return null;
+    const json = atob(payload.replace(/-/g, '+').replace(/_/g, '/'));
+    const sessionId = JSON.parse(json).session_id;
+    return typeof sessionId === 'string' && sessionId ? sessionId : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Registers or updates the current device, linked to its auth session so that
+ * revoking the device can also end that session.
+ */
+export async function registerCurrentDevice(userId: string, sessionId: string | null = null): Promise<void> {
   try {
     const deviceId = getOrCreateDeviceId();
     const { deviceType, osName, browserName } = detectDeviceInfo();
 
-    await supabase
+    const { error } = await supabase
       .from('user_devices')
       .upsert({
         user_id: userId,
@@ -81,12 +99,14 @@ export async function registerCurrentDevice(userId: string): Promise<void> {
         device_type: deviceType,
         os_name: osName,
         browser_name: browserName,
+        session_id: sessionId,
         last_active: new Date().toISOString()
       }, {
         onConflict: 'user_id,device_id'
       });
+    if (error) throw error;
   } catch (err) {
-    // Fail silently if table is not yet created in Supabase
+    // Never block sign-in on this; the device list just won't update.
     console.warn('Could not register device session:', err);
   }
 }
@@ -111,21 +131,24 @@ export async function fetchUserDevices(userId: string): Promise<UserDevice[]> {
 }
 
 /**
- * Revokes / deletes a device session by record ID.
+ * Logs a device out remotely. The `revoke_device` database function deletes the device
+ * row AND its auth session (refresh token) in one transaction, only for the caller's own
+ * devices, so the revoked browser cannot quietly keep its access.
  */
 export async function revokeDevice(deviceRecordId: string): Promise<void> {
-  const { error } = await supabase
-    .from('user_devices')
-    .delete()
-    .eq('id', deviceRecordId);
-
+  const { error } = await supabase.rpc('revoke_device', { p_device_record_id: deviceRecordId });
   if (error) throw error;
 }
 
 /**
- * Checks if this current device is already known and registered for this user in Supabase.
+ * Checks whether this device is still authorized (not revoked).
+ *
+ * Fails CLOSED: any error counts as revoked, so blocking this request cannot keep a
+ * revoked device alive. The only exception is a browser that is genuinely offline,
+ * where the vault keeps working from its encrypted cache.
  */
-export async function isDeviceRegistered(userId: string): Promise<boolean> {
+export async function isCurrentDeviceValid(userId: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
   try {
     const deviceId = getOrCreateDeviceId();
     const { data, error } = await supabase
@@ -136,31 +159,11 @@ export async function isDeviceRegistered(userId: string): Promise<boolean> {
       .maybeSingle();
 
     if (error) {
-      console.warn('Could not verify registered device status:', error);
+      console.warn('Device authorization check failed:', error);
       return false;
     }
     return !!data;
   } catch {
     return false;
-  }
-}
-
-/**
- * Checks if this current device is still authorized (not revoked).
- */
-export async function isCurrentDeviceValid(userId: string): Promise<boolean> {
-  try {
-    const deviceId = getOrCreateDeviceId();
-    const { data, error } = await supabase
-      .from('user_devices')
-      .select('id')
-      .eq('user_id', userId)
-      .eq('device_id', deviceId)
-      .maybeSingle();
-
-    if (error) return true; // Fail open if offline/table not ready
-    return !!data;
-  } catch {
-    return true;
   }
 }

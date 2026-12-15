@@ -1,4 +1,4 @@
-import { set, get } from 'idb-keyval';
+import { set, get, del } from 'idb-keyval';
 
 // Key structure for the cache
 const CACHE_KEY = (userId: string) => `vaultix_cache_${userId}`;
@@ -27,4 +27,12 @@ export async function saveEncryptedVaultCache(userId: string, data: Omit<VaultCa
  */
 export async function loadEncryptedVaultCache(userId: string): Promise<VaultCacheData | undefined> {
   return await get(CACHE_KEY(userId));
+}
+
+/**
+ * Removes this user's encrypted vault copy from the device. Called on sign-out and
+ * when the device is revoked, so nothing of the vault stays behind on shared machines.
+ */
+export async function clearEncryptedVaultCache(userId: string): Promise<void> {
+  await del(CACHE_KEY(userId));
 }

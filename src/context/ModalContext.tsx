@@ -19,9 +19,18 @@ export interface ConfirmOptions {
   isDestructive?: boolean;
 }
 
+export interface PasswordPromptOptions {
+  title?: string;
+  message: string | React.ReactNode;
+  confirmText?: string;
+  placeholder?: string;
+}
+
 interface ModalContextType {
   showAlert: (options: AlertOptions) => Promise<void>;
   showConfirm: (options: ConfirmOptions) => Promise<boolean>;
+  /** Asks for a password; resolves to the entered value, or null when cancelled. */
+  showPasswordPrompt: (options: PasswordPromptOptions) => Promise<string | null>;
 }
 
 const ModalContext = createContext<ModalContextType | undefined>(undefined);
@@ -36,8 +45,12 @@ export function ModalProvider({ children }: { children: React.ReactNode }) {
     confirmText: string;
     cancelText: string;
     isDestructive: boolean;
+    /** Set for password prompts. */
+    passwordPlaceholder?: string;
     resolve: (value: any) => void;
   } | null>(null);
+  // Kept outside modalState so typing does not rebuild the whole modal.
+  const [promptValue, setPromptValue] = useState('');
 
   const showAlert = useCallback((options: AlertOptions): Promise<void> => {
     return new Promise((resolve) => {
@@ -71,17 +84,39 @@ export function ModalProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
+  const showPasswordPrompt = useCallback((options: PasswordPromptOptions): Promise<string | null> => {
+    setPromptValue('');
+    return new Promise((resolve) => {
+      setModalState({
+        isOpen: true,
+        isConfirm: true,
+        title: options.title || 'Confirm it\'s you',
+        message: options.message,
+        type: 'warning',
+        confirmText: options.confirmText || 'Confirm',
+        cancelText: 'Cancel',
+        isDestructive: false,
+        passwordPlaceholder: options.placeholder || 'Master Password',
+        resolve,
+      });
+    });
+  }, []);
+
+  const isPasswordPrompt = modalState?.passwordPlaceholder !== undefined;
+
   const handleConfirm = () => {
     if (modalState) {
-      modalState.resolve(true);
+      modalState.resolve(isPasswordPrompt ? promptValue : true);
       setModalState(null);
+      setPromptValue('');
     }
   };
 
   const handleCancel = () => {
     if (modalState) {
-      modalState.resolve(false);
+      modalState.resolve(isPasswordPrompt ? null : false);
       setModalState(null);
+      setPromptValue('');
     }
   };
 
@@ -99,7 +134,7 @@ export function ModalProvider({ children }: { children: React.ReactNode }) {
   };
 
   return (
-    <ModalContext.Provider value={{ showAlert, showConfirm }}>
+    <ModalContext.Provider value={{ showAlert, showConfirm, showPasswordPrompt }}>
       {children}
       {modalState && modalState.isOpen && (
         <div 
@@ -153,6 +188,25 @@ export function ModalProvider({ children }: { children: React.ReactNode }) {
                 <div style={{ fontSize: '0.92rem', color: 'var(--text-secondary)', lineHeight: 1.5, wordBreak: 'break-word', whiteSpace: 'pre-line' }}>
                   {modalState.message}
                 </div>
+                {isPasswordPrompt && (
+                  <form
+                    onSubmit={(e) => { e.preventDefault(); if (promptValue) handleConfirm(); }}
+                    style={{ marginTop: '0.85rem' }}
+                  >
+                    <input
+                      type="password"
+                      value={promptValue}
+                      onChange={(e) => setPromptValue(e.target.value)}
+                      placeholder={modalState.passwordPlaceholder}
+                      autoComplete="current-password"
+                      autoCorrect="off"
+                      autoCapitalize="off"
+                      spellCheck="false"
+                      autoFocus
+                      style={{ width: '100%' }}
+                    />
+                  </form>
+                )}
               </div>
               <button
                 onClick={handleCancel}
@@ -184,13 +238,14 @@ export function ModalProvider({ children }: { children: React.ReactNode }) {
               <button
                 type="button"
                 onClick={handleConfirm}
+                disabled={isPasswordPrompt && !promptValue}
                 className="btn-primary"
                 style={{
                   minWidth: '95px',
                   padding: '0.6rem 1.25rem',
                   backgroundColor: modalState.isDestructive ? 'var(--error-color)' : undefined
                 }}
-                autoFocus
+                autoFocus={!isPasswordPrompt}
               >
                 {modalState.confirmText}
               </button>

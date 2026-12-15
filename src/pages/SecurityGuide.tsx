@@ -221,7 +221,7 @@ export default function SecurityGuide() {
             <ol style={{ fontSize: '0.86rem', color: 'var(--text-secondary)', paddingLeft: '1.25rem', display: 'flex', flexDirection: 'column', gap: '0.45rem', marginBottom: '0.85rem' }}>
               <li>Take your new phone or computer and open <strong>Vaultix</strong>.</li>
               <li>Sign in with your email and account password.</li>
-              <li><strong>Two-Step Verification:</strong> Because Vaultix detects a new device, it will send a 6-digit verification code to your email. Enter this code to verify your identity.</li>
+              <li><strong>Two-Factor Authentication:</strong> Enter the 6-digit code from your authenticator app. If the lost phone held your only authenticator, use your backup authenticator (add one in <strong>Settings → Two-Factor Authentication</strong> before you need it).</li>
               <li>Enter your <strong>Master Password</strong> to decrypt your vault.</li>
               <li>Go to <strong>Settings</strong> and turn on <strong>Device Biometrics</strong> to pair your new phone's fingerprint or face sensor.</li>
               <li>Under <strong>Logged-in Devices</strong>, you can tap <strong>"Log out"</strong> next to your old or lost phone to remotely revoke its access.</li>

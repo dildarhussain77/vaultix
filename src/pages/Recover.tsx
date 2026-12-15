@@ -1,19 +1,11 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { supabase } from '../lib/supabase';
+import { KeyRound, ShieldAlert } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useVault } from '../context/VaultContext';
-import {
-  deriveKeyFromPhrase,
-  deriveKeyFromPassword,
-  unwrapDataKey,
-  wrapDataKey,
-  base64ToBuffer,
-  bufferToBase64,
-  generateSalt,
-  generateIV
-} from '../lib/crypto';
-import { KeyRound, ShieldAlert } from 'lucide-react';
+import { verifyBiometrics } from '../lib/biometrics';
+import { fetchWrappedKeys, resetMasterPassword, unwrapWithRecoveryPhrase, unwrapWithMasterPassword } from '../lib/vaultKeys';
+import { validateNewMasterPassword, MIN_MASTER_PASSWORD_LENGTH } from '../lib/validation';
 
 export default function Recover() {
   const { user } = useAuth();
@@ -25,6 +17,7 @@ export default function Recover() {
   const [newMasterPassword, setNewMasterPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
 
+  // Short-lived extractable copy, needed once to re-wrap under the new password.
   const [dataKeyTemp, setDataKeyTemp] = useState<CryptoKey | null>(null);
 
   const [loading, setLoading] = useState(false);
@@ -38,24 +31,20 @@ export default function Recover() {
     try {
       if (!user) throw new Error("Not authenticated");
 
-      const { data, error: dbError } = await supabase
-        .from('wrapped_keys')
-        .select('*')
-        .eq('user_id', user.id)
-        .single();
+      const row = await fetchWrappedKeys(user.id).catch(() => null);
+      if (!row) throw new Error("Could not fetch key data.");
 
-      if (dbError || !data) throw new Error("Could not fetch key data.");
+      // The phrase is normalised here (case, extra spaces, line breaks), not while typing.
+      const dk = await unwrapWithRecoveryPhrase(row, recoveryPhrase, { extractable: true });
 
-      const salt = base64ToBuffer(data.recovery_phrase_salt);
-      const rpKek = await deriveKeyFromPhrase(recoveryPhrase, salt);
-
-      try {
-        const dk = await unwrapDataKey(data.wrapped_data_key_rp, rpKek);
-        setDataKeyTemp(dk);
-        setStep(2); // Move to reset password step
-      } catch (cryptoErr) {
-        throw new Error("Invalid Recovery Phrase.");
+      // Recovery must not be a way around the biometric gate of this device.
+      if (!(await verifyBiometrics(user.id))) {
+        throw new Error("Biometric verification (Face/Fingerprint) failed or was cancelled.");
       }
+
+      setRecoveryPhrase('');
+      setDataKeyTemp(dk);
+      setStep(2); // Move to reset password step
     } catch (err: any) {
       setError(err.message || "Recovery failed.");
     } finally {
@@ -65,12 +54,9 @@ export default function Recover() {
 
   const handleResetPassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (newMasterPassword.length < 8) {
-      setError("Master Password must be at least 8 characters long.");
-      return;
-    }
-    if (newMasterPassword !== confirmPassword) {
-      setError("Passwords do not match.");
+    const validationError = validateNewMasterPassword(newMasterPassword, confirmPassword);
+    if (validationError) {
+      setError(validationError);
       return;
     }
     if (!dataKeyTemp || !user) return;
@@ -79,32 +65,18 @@ export default function Recover() {
     setError(null);
 
     try {
-      // 1. Generate new salt and IV for the new Master Password
-      const newSalt = generateSalt();
-      const newIv = generateIV();
+      await resetMasterPassword(user.id, dataKeyTemp, newMasterPassword);
 
-      // 2. Derive new KEK from new Master Password
-      const newMpKek = await deriveKeyFromPassword(newMasterPassword, newSalt);
+      // Re-open with a NON-extractable key for the session; drop the extractable copy.
+      const row = await fetchWrappedKeys(user.id);
+      if (!row) throw new Error("Could not fetch key data.");
+      const sessionKey = await unwrapWithMasterPassword(row, newMasterPassword);
+      setDataKeyTemp(null);
+      setNewMasterPassword('');
+      setConfirmPassword('');
 
-      // 3. Re-wrap the Data Key with the new KEK
-      const { wrappedKeyBase64 } = await wrapDataKey(dataKeyTemp, newMpKek);
-
-      // 4. Update the wrapped_keys row in Supabase
-      const { error: updateError } = await supabase
-        .from('wrapped_keys')
-        .update({
-          wrapped_data_key_mp: wrappedKeyBase64,
-          master_password_salt: bufferToBase64(newSalt),
-          iv_mp: bufferToBase64(newIv)
-        })
-        .eq('user_id', user.id);
-
-      if (updateError) throw updateError;
-
-      // 5. Unlock vault and redirect
-      unlockVault(dataKeyTemp);
+      unlockVault(sessionKey);
       navigate('/');
-
     } catch (err: any) {
       setError(err.message || "Failed to reset password.");
     } finally {
@@ -128,9 +100,13 @@ export default function Recover() {
             <textarea
               required
               value={recoveryPhrase}
-              onChange={(e) => setRecoveryPhrase(e.target.value.toLowerCase().trim())}
+              onChange={(e) => setRecoveryPhrase(e.target.value)}
               placeholder="word1 word2 word3..."
               rows={3}
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck="false"
             />
           </div>
 
@@ -159,7 +135,8 @@ export default function Recover() {
             required
             value={newMasterPassword}
             onChange={(e) => setNewMasterPassword(e.target.value)}
-            placeholder="New Master Password"
+            placeholder={`New Master Password (at least ${MIN_MASTER_PASSWORD_LENGTH} characters)`}
+            autoComplete="new-password"
           />
         </div>
 
@@ -170,6 +147,7 @@ export default function Recover() {
             value={confirmPassword}
             onChange={(e) => setConfirmPassword(e.target.value)}
             placeholder="Confirm New Password"
+            autoComplete="new-password"
           />
         </div>
 

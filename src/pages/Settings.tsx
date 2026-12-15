@@ -4,28 +4,18 @@ import { useAuth } from '../context/AuthContext';
 import { useVault } from '../context/VaultContext';
 import { useModal } from '../context/ModalContext';
 import { useToast } from '../context/ToastContext';
-import { supabase } from '../lib/supabase';
-import { 
-  generateRecoveryPhrase, 
-  generateSalt, 
-  deriveKeyFromPhrase, 
-  wrapDataKey, 
-  bufferToBase64 
-} from '../lib/crypto';
 import { loadEncryptedVaultCache } from '../lib/cache';
-import { restoreBackup, type BackupData } from '../lib/backup';
+import MfaSettingsSection from '../components/mfa/MfaSettingsSection';
+import { createBackup, downloadBackup, parseBackupFile, restoreBackup } from '../lib/backup';
+import { regenerateRecoveryPhrase } from '../lib/vaultKeys';
+import { useMasterPasswordReauth } from '../hooks/useMasterPasswordReauth';
 import { 
   isBiometricsAvailable, 
   getBiometricConfig, 
   registerBiometrics, 
   disableBiometrics 
 } from '../lib/biometrics';
-import {
-  fetchUserDevices,
-  revokeDevice,
-  getOrCreateDeviceId,
-  type UserDevice
-} from '../lib/devices';
+import { fetchUserDevices, type UserDevice } from '../lib/devices';
 import {
   isNotificationsEnabled,
   enableNotifications,
@@ -43,10 +33,7 @@ import {
   Lock, 
   LogOut, 
   AlertTriangle,
-  Smartphone,
   Laptop,
-  Trash2,
-  CheckCircle2,
   Bell,
   BellOff
 } from 'lucide-react';
@@ -58,6 +45,8 @@ export default function Settings() {
   const { showAlert, showConfirm } = useModal();
   const { showToast } = useToast();
 
+  const reauthenticate = useMasterPasswordReauth();
+
   // Biometrics State
   const [biometricsAvailable, setBiometricsAvailable] = useState(false);
   const [biometricsEnabled, setBiometricsEnabled] = useState(false);
@@ -66,10 +55,8 @@ export default function Settings() {
   const [newRecoveryPhrase, setNewRecoveryPhrase] = useState<string | null>(null);
   const [isRegenerating, setIsRegenerating] = useState(false);
 
-  // Logged-in Devices State
+  // Logged-in Devices (count shown on the "Logged-in Devices" card)
   const [devices, setDevices] = useState<UserDevice[]>([]);
-  const [loadingDevices, setLoadingDevices] = useState(false);
-  const currentDeviceId = getOrCreateDeviceId();
 
   // Notifications State
   const [notificationsSupported, setNotificationsSupported] = useState(false);
@@ -105,83 +92,38 @@ export default function Settings() {
   };
 
   useEffect(() => {
-    async function checkBio() {
-      if (!user) return;
-      const available = await isBiometricsAvailable();
-      setBiometricsAvailable(available);
-      const config = getBiometricConfig(user.id);
-      setBiometricsEnabled(!!config?.enabled);
-    }
-    checkBio();
-  }, [user]);
-
-  // Load registered devices
-  const loadDevices = async () => {
     if (!user) return;
-    setLoadingDevices(true);
-    const list = await fetchUserDevices(user.id);
-    setDevices(list);
-    setLoadingDevices(false);
-  };
-
-  useEffect(() => {
-    loadDevices();
-  }, [user]);
-
-  const handleRevokeDevice = async (device: UserDevice) => {
-    const isCurrent = device.device_id === currentDeviceId;
-    const confirmed = await showConfirm({
-      title: isCurrent ? "Log out this device?" : "Log out remote device?",
-      message: isCurrent 
-        ? "This is your current device. Logging it out will sign you out of Vaultix."
-        : `Are you sure you want to log out ${device.os_name} (${device.browser_name})?`,
-      confirmText: "Log out device",
-      type: "warning"
+    let cancelled = false;
+    Promise.all([isBiometricsAvailable(), getBiometricConfig(user.id)]).then(([available, config]) => {
+      if (cancelled) return;
+      setBiometricsAvailable(available);
+      setBiometricsEnabled(!!config);
     });
-
-    if (!confirmed) return;
-
-    try {
-      await revokeDevice(device.id);
-      showToast("Device logged out", "info");
-
-      // Send security alert notification to in-app notification center and OS
-      const { sendNotification } = await import('../lib/notifications');
-      sendNotification(
-        'Vaultix Security: Device Logged Out',
-        `${device.os_name} (${device.browser_name}) session was revoked.`,
-        'warning'
-      );
-
-      if (isCurrent) {
-        navigator.clipboard.writeText('').catch(() => {});
-        signOut();
-      } else {
-        await loadDevices();
-      }
-    } catch (err: any) {
-      showAlert({
-        title: "Error",
-        message: err.message || "Failed to log out device",
-        type: "error"
-      });
-    }
-  };
+    fetchUserDevices(user.id).then((list) => {
+      if (!cancelled) setDevices(list);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [user]);
 
   // --- BIOMETRIC TOGGLE ---
   const handleToggleBiometrics = async () => {
     if (!user) return;
     if (biometricsEnabled) {
-      const confirmed = await showConfirm({
+      // Turning a security gate OFF requires proving it's really the owner.
+      const confirmed = await reauthenticate({
         title: "Disable Biometrics",
-        message: "Are you sure you want to disable biometric verification on this device?",
+        reason: "Enter your Master Password to turn off biometric verification on this device.",
         confirmText: "Disable",
-        isDestructive: true
       });
-      if (confirmed) {
-        disableBiometrics(user.id);
+      if (!confirmed) return;
+      try {
+        await disableBiometrics(user.id);
         setBiometricsEnabled(false);
         showToast("Device biometrics disabled", "info");
+      } catch (err: any) {
+        await showAlert({ title: "Biometrics", message: err.message || "Failed to disable biometrics.", type: "error" });
       }
     } else {
       try {
@@ -204,23 +146,7 @@ export default function Settings() {
     try {
       const cache = await loadEncryptedVaultCache(user.id);
       if (!cache) throw new Error("No local data found to backup");
-
-      const backup = {
-        version: "1.0",
-        export_date: new Date().toISOString(),
-        user_id: user.id,
-        wrapped_keys: cache.wrapped_keys,
-        folders: cache.folders,
-        credentials: cache.credentials
-      };
-
-      const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `vaultix-backup-${new Date().toISOString().split('T')[0]}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
+      downloadBackup(createBackup(user.id, cache));
       showToast("Backup exported", "success");
     } catch (err) {
       console.error("Backup failed", err);
@@ -231,11 +157,11 @@ export default function Settings() {
   // --- IMPORT BACKUP ---
   const handleImportBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file || !user) return;
+    if (!file || !user || !dataKey) return;
 
     const confirmed = await showConfirm({
       title: "Import Backup",
-      message: "Importing a backup will merge matching credentials and restore your folders into Supabase. Do you want to proceed?",
+      message: "Importing a backup will merge matching credentials and restore your folders into Supabase. Your master password and recovery phrase are not changed. Do you want to proceed?",
       confirmText: "Import",
       type: "info"
     });
@@ -246,10 +172,9 @@ export default function Settings() {
     }
 
     try {
-      const text = await file.text();
-      const backupData: BackupData = JSON.parse(text);
-
-      await restoreBackup(backupData, user.id);
+      const backup = parseBackupFile(await file.text(), user.id);
+      // Must belong to THIS vault (decrypts with the current key); keys are never replaced.
+      await restoreBackup(backup, user.id, { verifyKey: dataKey });
       showToast("Backup restored successfully", "success");
     } catch (err: any) {
       await showAlert({ title: "Restore Failed", message: err.message || 'Failed to restore backup.', type: "error" });
@@ -260,35 +185,18 @@ export default function Settings() {
 
   // --- REGENERATE PHRASE ---
   const handleRegeneratePhrase = async () => {
-    if (!user || !dataKey) return;
+    if (!user) return;
 
-    const confirmed = await showConfirm({
+    const reauth = await reauthenticate({
       title: "Regenerate Recovery Phrase",
-      message: "Generating a new phrase will instantly invalidate your old recovery phrase. Are you sure you want to continue?",
+      reason: "Generating a new phrase will instantly invalidate your old recovery phrase. Enter your Master Password to continue.",
       confirmText: "Regenerate",
-      type: "warning",
-      isDestructive: true
     });
-
-    if (!confirmed) return;
+    if (!reauth) return;
 
     setIsRegenerating(true);
     try {
-      const phrase = generateRecoveryPhrase();
-      const salt = generateSalt();
-      const recoveryKek = await deriveKeyFromPhrase(phrase, salt);
-      const wrappedDataKey = await wrapDataKey(dataKey, recoveryKek);
-
-      const { error } = await supabase
-        .from('wrapped_keys')
-        .update({
-          recovery_phrase_salt: bufferToBase64(salt),
-          wrapped_data_key_rp: wrappedDataKey.wrappedKeyBase64
-        })
-        .eq('user_id', user.id);
-
-      if (error) throw error;
-
+      const phrase = await regenerateRecoveryPhrase(user.id, reauth.masterPassword);
       setNewRecoveryPhrase(phrase);
       showToast("Recovery phrase updated", "success");
     } catch (err) {
@@ -316,6 +224,9 @@ export default function Settings() {
             <h1 style={{ fontSize: '1.4rem', fontWeight: 700 }}>Settings</h1>
           </div>
         </div>
+
+        {/* Section: Two-Factor Authentication */}
+        <MfaSettingsSection />
 
         {/* Section: Device Biometrics */}
         {biometricsAvailable && (

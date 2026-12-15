@@ -2,6 +2,8 @@ import React, { createContext, useContext, useEffect, useState, useRef } from 'r
 import { useAuth } from './AuthContext';
 
 const AUTO_LOCK_MS = 5 * 60 * 1000; // 5 minutes
+/** Lock when the app was in the background (tab hidden / phone locked) at least this long. */
+const HIDDEN_LOCK_MS = 60 * 1000;
 
 interface VaultContextType {
   dataKey: CryptoKey | null;
@@ -48,6 +50,20 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
       timeout = setTimeout(lockVault, AUTO_LOCK_MS);
     };
 
+    // Background timers are throttled or frozen (mobile), so also check on return.
+    let hiddenAt: number | null = null;
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        hiddenAt = Date.now();
+      } else if (hiddenAt !== null && Date.now() - hiddenAt >= HIDDEN_LOCK_MS) {
+        lockVault();
+      } else {
+        hiddenAt = null;
+        resetTimer();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
     // Listen for user activity
     window.addEventListener('mousemove', resetTimer);
     window.addEventListener('keydown', resetTimer);
@@ -59,6 +75,7 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
 
     return () => {
       clearTimeout(timeout);
+      document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('mousemove', resetTimer);
       window.removeEventListener('keydown', resetTimer);
       window.removeEventListener('scroll', resetTimer);

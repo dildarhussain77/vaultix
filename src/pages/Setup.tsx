@@ -1,16 +1,9 @@
 import React, { useState } from 'react';
-import { supabase } from '../lib/supabase';
 import { useAuth } from '../context/AuthContext';
 import { useNavigate } from 'react-router-dom';
-import {
-  generateDataKey,
-  deriveKeyFromPassword,
-  deriveKeyFromPhrase,
-  wrapDataKey,
-  generateRecoveryPhrase,
-  bufferToBase64,
-} from '../lib/crypto';
-import { restoreBackup, type BackupData } from '../lib/backup';
+import { createVaultKeys, insertWrappedKeys } from '../lib/vaultKeys';
+import { parseBackupFile, restoreBackup } from '../lib/backup';
+import { validateNewMasterPassword, MIN_MASTER_PASSWORD_LENGTH } from '../lib/validation';
 import { Shield, Upload } from 'lucide-react';
 import PasswordStrength from '../components/PasswordStrength';
 import { useModal } from '../context/ModalContext';
@@ -30,42 +23,23 @@ export default function Setup() {
 
   const handleSetup = async (e: React.FormEvent) => {
     e.preventDefault();
-    setLoading(true);
     setError(null);
 
-    if (masterPassword !== confirmPassword) {
-      setError("Passwords do not match");
-      setLoading(false);
+    const validationError = validateNewMasterPassword(masterPassword, confirmPassword);
+    if (validationError) {
+      setError(validationError);
       return;
     }
 
+    setLoading(true);
     try {
       if (!user) throw new Error("No authenticated user");
 
-      const dataKey = await generateDataKey();
-
-      const mpSalt = window.crypto.getRandomValues(new Uint8Array(16));
-      const rpSalt = window.crypto.getRandomValues(new Uint8Array(16));
-
-      const mpKek = await deriveKeyFromPassword(masterPassword, mpSalt);
-
-      const phrase = generateRecoveryPhrase();
-      const rpKek = await deriveKeyFromPhrase(phrase, rpSalt);
-
-      const wrappedWithMp = await wrapDataKey(dataKey, mpKek);
-      const wrappedWithRp = await wrapDataKey(dataKey, rpKek);
-
-      const { error: insertError } = await supabase.from('wrapped_keys').insert({
-        user_id: user.id,
-        wrapped_data_key_mp: wrappedWithMp.wrappedKeyBase64,
-        iv_mp: '',
-        wrapped_data_key_rp: wrappedWithRp.wrappedKeyBase64,
-        iv_rp: '', // AES-KW does not use IV
-        master_password_salt: bufferToBase64(mpSalt),
-        recovery_phrase_salt: bufferToBase64(rpSalt)
-      });
-
-      if (insertError) throw insertError;
+      const { row, phrase } = await createVaultKeys(user.id, masterPassword);
+      // INSERT, never upsert: an existing vault can't be overwritten from this page.
+      await insertWrappedKeys(row);
+      setMasterPassword('');
+      setConfirmPassword('');
 
       await showAlert({
         title: "Setup Complete!",
@@ -90,10 +64,10 @@ export default function Setup() {
     setRestoreError(null);
 
     try {
-      const text = await file.text();
-      const backupData: BackupData = JSON.parse(text);
-
-      await restoreBackup(backupData, user.id);
+      const backup = parseBackupFile(await file.text(), user.id);
+      // This page only runs for accounts without a vault, so the key row may be restored
+      // (inserted, so it can never replace an existing one).
+      await restoreBackup(backup, user.id, { restoreKeys: true });
 
       await showAlert({
         title: "Backup Restored",
@@ -127,7 +101,8 @@ export default function Setup() {
             required
             value={masterPassword}
             onChange={(e) => setMasterPassword(e.target.value)}
-            placeholder="Make it strong and memorable"
+            placeholder={`At least ${MIN_MASTER_PASSWORD_LENGTH} characters`}
+            autoComplete="new-password"
           />
           <PasswordStrength password={masterPassword} />
         </div>

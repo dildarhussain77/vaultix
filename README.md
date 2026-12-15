@@ -13,14 +13,14 @@ All encryption and decryption execute locally in the browser using the browser's
 *   **Concepts Used**: Envelope Encryption, Key Derivation, Symmetric Encryption, PBKDF2, AES-KW, AES-GCM.
 *   **How it works**:
     1.  When setting up your vault, the app generates a cryptographically secure, random 256-bit **Data Key**.
-    2.  It derives a Key Encryption Key (KEK) from your **Master Password** using `PBKDF2` with a unique 16-byte salt and **300,000 SHA-256 iterations**.
+    2.  It derives a Key Encryption Key (KEK) from your **Master Password** using `PBKDF2` with a unique 16-byte salt and **600,000 SHA-256 iterations** (OWASP 2023). Vaults created with the older 300,000 setting are re-wrapped automatically on the next unlock.
     3.  The Data Key is encrypted (wrapped) using the KEK via `AES-KW` (Key Wrap).
     4.  Only the *wrapped* Data Key and salt are stored in Supabase. Your Master Password is never saved, transmitted, or logged.
     5.  When you add or update any credential, the payload is encrypted locally with the raw Data Key using `AES-GCM 256-bit` (with a unique 12-byte initialization vector) before being sent to the database.
 
 ### 2. Emergency Recovery & Phrase Regeneration
 If you forget your Master Password, you can recover full access to your vault using a 12-word recovery phrase.
-*   **Concepts Used**: BIP39-style Wordlist derivation, Cryptographic Re-wrapping.
+*   **Concepts Used**: Standard BIP39 English wordlist (2,048 words, 128 bits of entropy), Cryptographic Re-wrapping.
 *   **How it works**:
     *   During setup, a 12-word Recovery Phrase is generated. A second KEK is derived from this phrase using `PBKDF2` (100,000 iterations), wrapping a duplicate copy of the Data Key (`wrapped_data_key_rp`).
     *   **Recovery Flow**: If you forget your Master Password, you enter the 12 words on the Recovery screen to unwrap the Data Key and set a brand new Master Password.
@@ -32,6 +32,7 @@ Vaultix supports physical device biometrics via the W3C Web Authentication API (
 *   **How it works**:
     *   You can turn on Biometrics in `Settings`. It generates a resident credential in your device's hardware security chip (Secure Enclave on iOS/macOS, Titan/TEE on Android/Windows).
     *   Enabling biometrics establishes **Two-Factor Physical Protection**: unlocking your vault on that device requires both your Master Password (knowledge factor) and your physical biometric verification (fingerprint or face).
+    *   Every biometric response is verified cryptographically (challenge, origin, user-verification flag and signature against the enrolled public key). The enrollment is stored server-side per device, so clearing browser storage cannot switch the gate off; turning it off requires the Master Password.
     *   Device-specific: turning on biometrics on your phone does not affect your laptop; each device pairs independently.
 
 ### 4. Active Device Tracking & Remote Logout
@@ -43,19 +44,20 @@ Track every physical phone, tablet, or laptop that has signed into your account.
     *   Highlights the active device with a green **"This Device"** badge and *"Active now"*.
     *   **Remote Logout**: Tap "Log out" next to any lost or old device. If that device is open, its background heartbeat automatically purges encryption keys from memory and signs the session out.
 
-### 5. Two-Step Verification on New Devices (Email OTP)
+### 5. Mandatory Two-Factor Authentication (Authenticator App / TOTP)
 Protects your account if someone discovers your email and account password.
-*   **Tech Used**: Supabase `signInWithOtp` and `verifyOtp`.
+*   **Tech Used**: Supabase Auth MFA (`mfa.enroll`, `mfa.challengeAndVerify`, Authenticator Assurance Levels).
 *   **How it works**:
-    *   **Known Devices**: Logging in on your regular phone or laptop proceeds directly with your Email + Password.
-    *   **New Devices**: If you sign in from an unrecognized device or private browsing window, Vaultix detects the new device and sends a **6-digit verification code** to your email.
-    *   Access is strictly gated until the 6-digit OTP code is confirmed, after which the device is registered into your authorized devices list.
+    *   **First sign-in**: after email + password, every user must scan a QR code with an authenticator app (Google Authenticator, Microsoft Authenticator, Authy, 1Password…) and confirm a 6-digit code.
+    *   **Every sign-in**: email + password gives only a partial session (`aal1`); the vault opens only after the current 6-digit code upgrades it to `aal2`.
+    *   **Backup authenticators**: add more apps or phones in `Settings > Two-Factor Authentication`; the last one can never be removed.
+    *   **Server-side enforcement**: RLS policies require `aal2` on every vault table, so the second factor cannot be skipped by calling the API directly.
 
 ### 6. 60-Second Clipboard Shield & 5-Minute Auto-Lock
 Prevents credential leaks to malicious background apps or shoulder surfers.
 *   **60-Second Clipboard Clear**: Whenever you copy a password, token, or secret, Vaultix starts a 60-second timer. After 60 seconds, the clipboard is wiped and an informative toast confirms the purge.
 *   **Focus-Aware Clearing**: If you switch to another tab or app to paste, Vaultix checks the elapsed time the moment you return; if 60 seconds have passed, it clears the clipboard immediately.
-*   **5-Minute Inactivity Auto-Lock**: If you leave Vaultix open without touching it for 5 minutes, or manually tap "Lock Vault", all decrypted keys are immediately wiped from RAM and the clipboard is cleared.
+*   **5-Minute Inactivity Auto-Lock**: If you leave Vaultix open without touching it for 5 minutes, or manually tap "Lock Vault", all decrypted keys are immediately wiped from RAM and the clipboard is cleared. The vault also locks when the app has been in the background (tab hidden / phone locked) for a minute.
 
 ### 7. Encrypted JSON Backups (.json)
 Total ownership and portability of your secrets.
@@ -107,12 +109,12 @@ A comprehensive breakdown of all frameworks, libraries, tools, and core architec
 | **React Router DOM 7 (`HashRouter`)** | Client-side routing with clean navigation and deep link support compatible with GitHub Pages hosting. |
 | **Supabase Client (`@supabase/supabase-js`)** | Backend-as-a-Service providing PostgreSQL persistence, real-time auth, and zero-knowledge encrypted data sync. |
 | **PostgreSQL Row Level Security (RLS)** | Server-side authorization ensuring users can only read and write their own encrypted rows (`auth.uid() = user_id`). |
-| **Supabase Auth & Email OTP** | User identity management supporting secure credential authentication and 6-digit two-step device verification. |
+| **Supabase Auth & TOTP MFA** | User identity management with mandatory authenticator-app two-factor authentication (aal2). |
 | **Web Crypto API (`crypto.subtle`)** | Hardware-accelerated browser cryptographic engine running AES-GCM, PBKDF2, and AES-KW entirely client-side. |
-| **PBKDF2 (Password-Based Key Derivation)** | Derives a 256-bit Key Encryption Key (KEK) using 300,000 SHA-256 iterations and random 16-byte salts against brute-force attacks. |
+| **PBKDF2 (Password-Based Key Derivation)** | Derives a 256-bit Key Encryption Key (KEK) using 600,000 SHA-256 iterations and random 16-byte salts against brute-force attacks. |
 | **AES-GCM (256-bit)** | Authenticated symmetric envelope encryption for credentials and folder names with unique 12-byte IVs per item. |
 | **AES-KW (Key Wrap / RFC 3394)** | Cryptographic wrapping and unwrapping of raw Data Keys using the Master Password and Recovery Phrase KEKs. |
-| **BIP39-Style Wordlist Derivation** | Generates a 12-word emergency recovery phrase allowing master password resets without server-side knowledge. |
+| **BIP39 Recovery Phrase** | Generates a 12-word emergency recovery phrase (standard BIP39 English wordlist, 128-bit entropy) allowing master password resets without server-side knowledge. |
 | **WebAuthn API (`navigator.credentials`)** | Hardware biometric authentication (Fingerprint / Touch ID / Face ID) creating physical two-factor verification. |
 | **Service Workers & Cache Storage** | Background script caching application assets for offline access and native mobile notification dispatching. |
 | **`vite-plugin-pwa`** | Progressive Web App integration providing web manifest, mobile installability, and auto-updating service worker lifecycle. |

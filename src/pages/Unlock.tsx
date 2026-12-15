@@ -1,17 +1,18 @@
-import { verifyBiometrics, getBiometricConfig } from '../lib/biometrics';
 import React, { useState, useEffect } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
-import { supabase } from '../lib/supabase';
+import { Lock, LogOut } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useVault } from '../context/VaultContext';
-import {
-  deriveKeyFromPassword,
-  unwrapDataKey,
-  base64ToBuffer
-} from '../lib/crypto';
-import { loadEncryptedVaultCache } from '../lib/cache';
-import { Lock, LogOut } from 'lucide-react';
 import { useModal } from '../context/ModalContext';
+import { verifyBiometrics } from '../lib/biometrics';
+import { isCurrentDeviceValid } from '../lib/devices';
+import { InvalidMasterPasswordError, loadWrappedKeys, unwrapWithMasterPassword, upgradeKdfIfNeeded } from '../lib/vaultKeys';
+import { getUnlockLockoutRemaining, recordFailedUnlock, resetUnlockThrottle } from '../lib/unlockThrottle';
+
+const formatWait = (ms: number) => {
+  const s = Math.ceil(ms / 1000);
+  return s >= 60 ? `${Math.ceil(s / 60)} min` : `${s} s`;
+};
 
 export default function Unlock() {
   const { user, signOut } = useAuth();
@@ -28,33 +29,15 @@ export default function Unlock() {
     async function checkSetupAndRevocation() {
       if (!user) return;
 
-      // 1. Check if this device was revoked remotely
-      try {
-        const { isCurrentDeviceValid } = await import('../lib/devices');
-        const valid = await isCurrentDeviceValid(user.id);
-        if (!valid) {
-          signOut();
-          return;
-        }
-      } catch (err) {
-        console.warn('Revocation check error:', err);
+      // 1. Check if this device was revoked remotely (fails closed while online)
+      if (!(await isCurrentDeviceValid(user.id))) {
+        signOut();
+        return;
       }
 
-      // 2. Check if setup is needed
-      try {
-        const { data, error } = await supabase.from('wrapped_keys').select('user_id').eq('user_id', user.id).single();
-        if (error || !data) {
-          const cache = await loadEncryptedVaultCache(user.id);
-          if (!cache || !cache.wrapped_keys) {
-            navigate('/setup');
-          }
-        }
-      } catch (err) {
-        const cache = await loadEncryptedVaultCache(user.id);
-        if (!cache || !cache.wrapped_keys) {
-          navigate('/setup');
-        }
-      }
+      // 2. No key row on the server or in the offline cache -> the vault was never set up
+      const { row } = await loadWrappedKeys(user.id);
+      if (!row) navigate('/setup');
     }
 
     checkSetupAndRevocation();
@@ -71,54 +54,53 @@ export default function Unlock() {
 
   const handleUnlock = async (e: React.FormEvent) => {
     e.preventDefault();
-    setLoading(true);
+    if (!user) return;
     setError(null);
 
-    try {
-      if (!user) throw new Error("No authenticated user");
+    // Throttle repeated wrong attempts on this device
+    const wait = getUnlockLockoutRemaining(user.id);
+    if (wait > 0) {
+      setError(`Too many wrong attempts. Try again in ${formatWait(wait)}.`);
+      return;
+    }
 
-      // 1. Try to fetch from Supabase, fallback to cache if offline
-      let keyData: any;
-      try {
-        const { data, error: dbError } = await supabase
-          .from('wrapped_keys')
-          .select('*')
-          .eq('user_id', user.id)
-          .single();
-        if (dbError) throw dbError;
-        keyData = data;
-      } catch (fetchErr) {
-        console.warn("Could not reach Supabase, falling back to local cache.");
-        const cache = await loadEncryptedVaultCache(user.id);
-        if (cache && cache.wrapped_keys) {
-          keyData = cache.wrapped_keys;
-        } else {
-          throw new Error("You are offline and have no local cache. Please connect to the internet.");
-        }
+    setLoading(true);
+    const password = masterPassword;
+    // Wipe the master password from state right away
+    setMasterPassword('');
+
+    try {
+      // 1. Key row from Supabase, or the offline cache
+      const { row, source } = await loadWrappedKeys(user.id);
+      if (!row) {
+        throw new Error(source === 'cache'
+          ? "You are offline and have no local cache. Please connect to the internet."
+          : "No vault found for this account.");
       }
 
-      // 2. Derive KEK from Master Password and Salt
-      const salt = base64ToBuffer(keyData.master_password_salt);
-      const mpKek = await deriveKeyFromPassword(masterPassword, salt);
-
-      // 3. Unwrap the Data Key
+      // 2. Derive the KEK and unwrap a NON-extractable data key
       let dataKey: CryptoKey;
       try {
-        dataKey = await unwrapDataKey(keyData.wrapped_data_key_mp, mpKek);
-      } catch (cryptoErr) {
-        throw new Error("Invalid Master Password.");
+        dataKey = await unwrapWithMasterPassword(row, password);
+      } catch (err) {
+        if (err instanceof InvalidMasterPasswordError) {
+          const lockout = recordFailedUnlock(user.id);
+          throw new Error(lockout > 0
+            ? `Invalid Master Password. Too many wrong attempts, try again in ${formatWait(lockout)}.`
+            : "Invalid Master Password.");
+        }
+        throw err;
+      }
+      resetUnlockThrottle(user.id);
+
+      // 3. Gate 2: Biometric Verification (if enrolled on this device)
+      if (!(await verifyBiometrics(user.id))) {
+        throw new Error("Biometric verification (Face/Fingerprint) failed or was cancelled.");
       }
 
-      // Wipe master password string from state right away
-      setMasterPassword('');
-
-      // 4. Gate 2: Biometric Verification (if enabled on this device)
-      const biometricConfig = getBiometricConfig(user.id);
-      if (biometricConfig?.enabled) {
-        const isVerified = await verifyBiometrics(user.id);
-        if (!isVerified) {
-          throw new Error("Biometric verification (Face/Fingerprint) failed or was cancelled.");
-        }
+      // 4. Vaults created with the older, weaker KDF setting are upgraded in place
+      if (source === 'server') {
+        upgradeKdfIfNeeded(row, password);
       }
 
       // Success! Both Master Password and Biometrics passed
@@ -129,8 +111,6 @@ export default function Unlock() {
       sendNotification('Vaultix: Vault Unlocked', 'Your secure vault was successfully unlocked.');
 
       navigate('/');
-
-
     } catch (err: any) {
       setError(err.message || "Failed to unlock vault.");
     } finally {

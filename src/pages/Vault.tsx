@@ -2,13 +2,14 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { supabase } from '../lib/supabase';
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
+import { isCurrentDeviceValid } from '../lib/devices';
+import { fetchWrappedKeys } from '../lib/vaultKeys';
 import { useVault } from '../context/VaultContext';
-import { encryptData, decryptData, generateRecoveryPhrase, deriveKeyFromPhrase, wrapDataKey, generateSalt, bufferToBase64 } from '../lib/crypto';
+import { encryptData, decryptData } from '../lib/crypto';
 import { saveEncryptedVaultCache, loadEncryptedVaultCache } from '../lib/cache';
-import { LogOut, Lock, Folder, Key, Plus, FileText, Download, ChevronRight, FolderPlus, Edit2, Trash2, Upload, Menu, X, Eye, EyeOff, Copy, Check, ShieldAlert, AlertTriangle, Search, ArrowLeft, Fingerprint, Settings as SettingsIcon, Bell, FolderInput, CheckSquare, Square, MoreVertical, Star } from 'lucide-react';
+import { LogOut, Lock, Folder, Key, Plus, FileText, ChevronRight, FolderPlus, Edit2, Trash2, Menu, X, Eye, EyeOff, Copy, Check, Search, ArrowLeft, Settings as SettingsIcon, Bell, FolderInput, CheckSquare, Square, MoreVertical, Star } from 'lucide-react';
 import PasswordStrength from '../components/PasswordStrength';
 import MoveCopyModal from '../components/MoveCopyModal';
-import { isBiometricsAvailable, getBiometricConfig, registerBiometrics, disableBiometrics } from '../lib/biometrics';
 import { useModal } from '../context/ModalContext';
 import { useToast } from '../context/ToastContext';
 import { getNotificationHistory, markAllNotificationsAsRead, clearNotificationHistory, type AppNotification } from '../lib/notifications';
@@ -73,14 +74,6 @@ export default function Vault() {
 
   const [editingCredId, setEditingCredId] = useState<string | null>(null);
   const [editingFolderId, setEditingFolderId] = useState<string | null>(null);
-
-  // Biometrics State
-  const [biometricsAvailable, setBiometricsAvailable] = useState(false);
-  const [biometricsEnabled, setBiometricsEnabled] = useState(false);
-
-  // Regeneration State
-  const [newRecoveryPhrase, setNewRecoveryPhrase] = useState<string | null>(null);
-  const [isRegenerating, setIsRegenerating] = useState(false);
 
   // Expanded Credential Fields
   const [formTitle, setFormTitle] = useState('');
@@ -315,7 +308,6 @@ export default function Vault() {
 
     const checkRevocation = async () => {
       if (user && document.visibilityState === 'visible') {
-        const { isCurrentDeviceValid } = await import('../lib/devices');
         const valid = await isCurrentDeviceValid(user.id);
         if (!valid) {
           navigator.clipboard.writeText('').catch(() => { });
@@ -372,15 +364,15 @@ export default function Vault() {
       let keysData: any = null;
 
       try {
-        const [{ data: cData, error: cErr }, { data: fData, error: fErr }, { data: kData, error: kErr }] = await Promise.all([
+        const [{ data: cData, error: cErr }, { data: fData, error: fErr }, kData] = await Promise.all([
           supabase.from('credentials').select('*').eq('user_id', user.id),
           supabase.from('folders').select('*').eq('user_id', user.id),
-          supabase.from('wrapped_keys').select('*').eq('user_id', user.id).single()
+          fetchWrappedKeys(user.id)
         ]);
 
         if (cErr) throw cErr;
         if (fErr) throw fErr;
-        if (kErr) throw kErr;
+        if (!kData) throw new Error('Key row missing');
 
         credData = cData;
         folderData = fData;
@@ -452,47 +444,6 @@ export default function Vault() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentFolderId]);
 
-  useEffect(() => {
-    async function checkBio() {
-      if (!user) return;
-      const available = await isBiometricsAvailable();
-      setBiometricsAvailable(available);
-      const config = getBiometricConfig(user.id);
-      setBiometricsEnabled(!!config?.enabled);
-    }
-    checkBio();
-  }, [user]);
-
-  const handleToggleBiometrics = async () => {
-    if (!user) return;
-    if (biometricsEnabled) {
-      const confirmed = await showConfirm({
-        title: "Disable Biometrics",
-        message: "Are you sure you want to disable biometric verification on this device?",
-        confirmText: "Disable",
-        isDestructive: true
-      });
-      if (confirmed) {
-        disableBiometrics(user.id);
-        setBiometricsEnabled(false);
-        showToast("Device biometrics disabled", "info");
-      }
-    } else {
-      try {
-        await registerBiometrics(user.id, user.email || "user@vaultix");
-        setBiometricsEnabled(true);
-        showToast("Device biometrics enabled", "success");
-      } catch (err: any) {
-        await showAlert({
-          title: "Biometrics Failed",
-          message: err.message || "Failed to enable biometrics.",
-          type: "error"
-        });
-      }
-    }
-  };
-
-
   // --- CREDENTIAL CRUD ---
 
   const handleSaveCredential = async (e: React.FormEvent) => {
@@ -530,7 +481,7 @@ export default function Vault() {
         const { error } = await supabase.from('credentials').update({
           data_encrypted: cipherTextBase64,
           iv: ivBase64,
-        }).eq('id', editingCredId);
+        }).eq('id', editingCredId).eq('user_id', user.id);
         if (error) throw error;
       } else {
         const { error } = await supabase.from('credentials').insert({
@@ -550,9 +501,10 @@ export default function Vault() {
 
       // Send native security notification
       const { sendNotification } = await import('../lib/notifications');
+      // Generic text only: notifications are stored unencrypted and shown on the lock screen.
       sendNotification(
         isUpdating ? 'Vaultix: Credential Updated' : 'Vaultix: Credential Created',
-        `"${payload.title}" was ${isUpdating ? 'updated' : 'saved'} in your vault.`
+        `A credential was ${isUpdating ? 'updated' : 'saved'} in your vault.`
       );
     } catch (err) {
       console.error(err);
@@ -575,7 +527,7 @@ export default function Vault() {
       const { error } = await supabase.from('credentials').update({
         data_encrypted: cipherTextBase64,
         iv: ivBase64
-      }).eq('id', cred.id);
+      }).eq('id', cred.id).eq('user_id', user.id);
 
       if (error) throw error;
       await loadData();
@@ -588,6 +540,7 @@ export default function Vault() {
 
   const handleDeleteCredential = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
+    if (!user) return;
     const confirmed = await showConfirm({
       title: "Delete Credential",
       message: "Are you sure you want to delete this credential? This cannot be undone.",
@@ -597,7 +550,7 @@ export default function Vault() {
     if (!confirmed) return;
 
     try {
-      const { error } = await supabase.from('credentials').delete().eq('id', id);
+      const { error } = await supabase.from('credentials').delete().eq('id', id).eq('user_id', user.id);
       if (error) throw error;
       await loadData();
       showToast("Credential deleted", "info");
@@ -644,7 +597,7 @@ export default function Vault() {
         const { error } = await supabase.from('folders').update({
           name_encrypted: cipherTextBase64,
           iv: ivBase64,
-        }).eq('id', editingFolderId);
+        }).eq('id', editingFolderId).eq('user_id', user.id);
         if (error) throw error;
       } else {
         const { error } = await supabase.from('folders').insert({
@@ -671,6 +624,7 @@ export default function Vault() {
 
   const handleDeleteFolder = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
+    if (!user) return;
     const hasChildFolders = folders.some(f => f.parent_id === id);
     const hasChildCreds = credentials.some(c => c.folder_id === id);
 
@@ -692,7 +646,7 @@ export default function Vault() {
     if (!confirmed) return;
 
     try {
-      const { error } = await supabase.from('folders').delete().eq('id', id);
+      const { error } = await supabase.from('folders').delete().eq('id', id).eq('user_id', user.id);
       if (error) throw error;
       if (currentFolderId === id) setCurrentFolderId(null);
       await loadData();
@@ -735,7 +689,8 @@ export default function Vault() {
         const { error: credErr } = await supabase
           .from('credentials')
           .update({ folder_id: targetFolderId })
-          .in('id', credIds);
+          .in('id', credIds)
+          .eq('user_id', user.id);
         if (credErr) throw credErr;
       }
 
@@ -744,7 +699,8 @@ export default function Vault() {
         const { error: fErr } = await supabase
           .from('folders')
           .update({ parent_id: targetFolderId })
-          .in('id', folderIds);
+          .in('id', folderIds)
+          .eq('user_id', user.id);
         if (fErr) throw fErr;
       }
 
@@ -871,14 +827,18 @@ export default function Vault() {
       if (!confirmed) return;
     }
 
+    if (!user) return;
     try {
       if (selectedCredIds.size > 0) {
-        await supabase.from('credentials').delete().in('id', Array.from(selectedCredIds));
+        const { error } = await supabase.from('credentials').delete().in('id', Array.from(selectedCredIds)).eq('user_id', user.id);
+        if (error) throw error;
       }
       if (allFolderIdsToDelete.size > 0) {
         // Delete credentials in descendant folders first
-        await supabase.from('credentials').delete().in('folder_id', Array.from(allFolderIdsToDelete));
-        await supabase.from('folders').delete().in('id', Array.from(allFolderIdsToDelete));
+        const { error: credError } = await supabase.from('credentials').delete().in('folder_id', Array.from(allFolderIdsToDelete)).eq('user_id', user.id);
+        if (credError) throw credError;
+        const { error: folderError } = await supabase.from('folders').delete().in('id', Array.from(allFolderIdsToDelete)).eq('user_id', user.id);
+        if (folderError) throw folderError;
       }
 
       exitSelectionMode();
@@ -913,108 +873,6 @@ export default function Vault() {
     setShowFormToken(false);
     setShowFormApiKey(false);
     setShowFormSecretKey(false);
-  };
-
-  const exportBackup = async () => {
-    if (!user) return;
-    try {
-      await loadData();
-      const cache = await loadEncryptedVaultCache(user.id);
-      if (!cache) throw new Error("No local data found to backup");
-
-      const backup = {
-        version: "1.0",
-        export_date: new Date().toISOString(),
-        user_id: user.id,
-        wrapped_keys: cache.wrapped_keys,
-        folders: cache.folders,
-        credentials: cache.credentials
-      };
-
-      const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `vaultix-backup-${new Date().toISOString().split('T')[0]}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
-      showToast("Backup exported", "success");
-    } catch (err) {
-      console.error("Backup failed", err);
-      await showAlert({ title: "Backup Failed", message: "Failed to generate encrypted backup file.", type: "error" });
-    }
-  };
-
-  const handleImportBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file || !user) return;
-
-    const confirmed = await showConfirm({
-      title: "Import Backup",
-      message: "Importing a backup will merge matching credentials and restore your folders into Supabase. Do you want to proceed?",
-      confirmText: "Import",
-      type: "info"
-    });
-
-    if (!confirmed) {
-      if (e.target) e.target.value = '';
-      return;
-    }
-
-    try {
-      const text = await file.text();
-      const backupData = JSON.parse(text);
-
-      const { restoreBackup } = await import('../lib/backup');
-      await restoreBackup(backupData, user.id);
-
-      await loadData();
-      showToast("Backup restored successfully", "success");
-    } catch (err: any) {
-      await showAlert({ title: "Restore Failed", message: err.message || 'Failed to restore backup.', type: "error" });
-    } finally {
-      if (e.target) e.target.value = '';
-    }
-  };
-
-  const handleRegeneratePhrase = async () => {
-    if (!user || !dataKey) return;
-
-    const confirmed = await showConfirm({
-      title: "Regenerate Recovery Phrase",
-      message: "Generating a new phrase will instantly invalidate your old recovery phrase. Are you sure you want to continue?",
-      confirmText: "Regenerate",
-      type: "warning",
-      isDestructive: true
-    });
-
-    if (!confirmed) return;
-
-    setIsRegenerating(true);
-    try {
-      const phrase = generateRecoveryPhrase();
-      const salt = generateSalt();
-      const recoveryKek = await deriveKeyFromPhrase(phrase, salt);
-      const wrappedDataKey = await wrapDataKey(dataKey, recoveryKek);
-
-      const { error } = await supabase
-        .from('wrapped_keys')
-        .update({
-          recovery_phrase_salt: bufferToBase64(salt),
-          wrapped_data_key_rp: wrappedDataKey.wrappedKeyBase64
-        })
-        .eq('user_id', user.id);
-
-      if (error) throw error;
-
-      setNewRecoveryPhrase(phrase);
-      await loadData();
-      showToast("Recovery phrase updated", "success");
-    } catch (err) {
-      console.error(err);
-      await showAlert({ title: "Regeneration Failed", message: "Failed to regenerate recovery phrase.", type: "error" });
-      setIsRegenerating(false);
-    }
   };
 
   const currentFolder = folders.find(f => f.id === currentFolderId);
@@ -2216,36 +2074,6 @@ export default function Vault() {
         onConfirm={handleExecuteMoveCopy}
       />
 
-      {/* Recovery Phrase Modal */}
-      {newRecoveryPhrase && (
-        <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: 'rgba(0,0,0,0.8)', display: 'flex', justifyContent: 'center', alignItems: 'center', zIndex: 1000, padding: '1rem' }}>
-          <div style={{ backgroundColor: 'var(--bg-secondary)', padding: '2rem', borderRadius: 'var(--radius-md)', maxWidth: '400px', width: '100%', border: '1px solid var(--border-color)', textAlign: 'center' }}>
-            <AlertTriangle size={48} color="var(--accent-purple)" style={{ marginBottom: '1rem' }} />
-            <h2 style={{ color: 'var(--accent-purple)', marginBottom: '1rem' }}>New Recovery Phrase</h2>
-            <p style={{ color: 'var(--text-secondary)', marginBottom: '1.5rem', fontSize: '0.9rem' }}>
-              Your old recovery phrase is now completely invalid. Please write down these 12 words in exactly this order and store them somewhere safe. <strong>We cannot recover them for you.</strong>
-            </p>
-
-            <div style={{
-              backgroundColor: 'var(--bg-tertiary)',
-              padding: '1.5rem',
-              borderRadius: 'var(--radius-sm)',
-              fontSize: '1.25rem',
-              fontWeight: 'bold',
-              letterSpacing: '1px',
-              lineHeight: '1.5',
-              wordSpacing: '0.5rem',
-              marginBottom: '2rem'
-            }}>
-              {newRecoveryPhrase}
-            </div>
-
-            <button onClick={() => { setNewRecoveryPhrase(null); setIsRegenerating(false); }} className="btn-primary" style={{ width: '100%', backgroundColor: 'var(--accent-purple)' }}>
-              I have saved these words safely
-            </button>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

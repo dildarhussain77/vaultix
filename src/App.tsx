@@ -14,12 +14,31 @@ import Devices from './pages/Devices';
 import Notifications from './pages/Notifications';
 import SecurityGuide from './pages/SecurityGuide';
 import ResetPassword from './pages/ResetPassword';
+import Mfa from './pages/Mfa';
 
+/** Requires a fully signed-in session: password AND second factor (aal2). */
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
-  const { session, isDeviceVerified } = useAuth();
-  
-  if (!session || !isDeviceVerified) {
+  const { session, mfaStatus } = useAuth();
+
+  if (!session) {
     return <Navigate to="/auth" replace />;
+  }
+  if (mfaStatus !== 'verified') {
+    return <Navigate to="/mfa" replace />;
+  }
+
+  return <>{children}</>;
+}
+
+/** The second-factor step: only for password-authenticated sessions that are not yet aal2. */
+function MfaRoute({ children }: { children: React.ReactNode }) {
+  const { session, mfaStatus } = useAuth();
+
+  if (!session) {
+    return <Navigate to="/auth" replace />;
+  }
+  if (mfaStatus === 'verified') {
+    return <Navigate to="/" replace />;
   }
 
   return <>{children}</>;
@@ -36,12 +55,17 @@ function VaultRoute({ children }: { children: React.ReactNode }) {
 }
 
 function AppRoutes() {
-  const { session, isDeviceVerified } = useAuth();
+  const { session, mfaStatus } = useAuth();
   const { dataKey } = useVault();
 
   return (
     <Routes>
-      <Route path="/auth" element={(!session || !isDeviceVerified) ? <Auth /> : <Navigate to="/" replace />} />
+      <Route path="/auth" element={!session ? <Auth /> : <Navigate to={mfaStatus === 'verified' ? '/' : '/mfa'} replace />} />
+      <Route path="/mfa" element={
+        <MfaRoute>
+          <Mfa />
+        </MfaRoute>
+      } />
       <Route path="/reset-password" element={<ResetPassword />} />
       
       <Route path="/setup" element={
