@@ -1,48 +1,57 @@
 name: Supabase Keep-Alive
 
-# Free-tier Supabase projects pause after ~7 days of inactivity.
-# This runs a tiny read-only query every 5 days to keep the project active.
+# Free-tier Supabase projects pause after 7 days without activity. This sends one tiny
+# read-only request every day, which keeps the project (and so the app, for every user)
+# awake.
+#
+# Why daily: GitHub may delay scheduled runs by hours or occasionally skip one. With a
+# daily schedule even several missed runs in a row stay well under the 7-day limit.
+# The minute is off the hour because top-of-the-hour schedules are the most delayed.
+#
+# GitHub disables scheduled workflows in public repositories after 60 days without
+# repository activity. Instead of pushing empty commits, the last step re-enables this
+# workflow through the API, which resets that timer and keeps the git history clean.
+#
+# If Supabase was already paused, this cannot wake it: restore the project once in the
+# Supabase dashboard. A failed run sends a GitHub notification email, so you will know.
 on:
   schedule:
-    - cron: '0 6 */5 * *'
+    - cron: '17 4 * * *'
   workflow_dispatch:
 
 permissions:
-  contents: write # needed only for the repo keep-alive commit below
+  actions: write   # re-enable this workflow (resets GitHub's inactivity timer)
+  contents: read
+
+concurrency:
+  group: supabase-keepalive
+  cancel-in-progress: false
 
 jobs:
   ping:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      # GitHub disables scheduled workflows in public repos after 60 days without repo activity.
-      # If the last commit is older than 45 days, add an empty commit to reset that timer.
-      # (Pushes made with GITHUB_TOKEN do not trigger the Pages deploy workflow.)
-      - name: Keep schedule alive (empty commit if repo is idle)
-        run: |
-          last=$(git log -1 --format=%ct)
-          now=$(date +%s)
-          age_days=$(( (now - last) / 86400 ))
-          echo "Last commit is $age_days day(s) old"
-          if [ "$age_days" -ge 45 ]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git commit --allow-empty -m "chore: keep scheduled workflows active"
-            git push
-          fi
-
       - name: Ping Supabase (read-only query)
         env:
           SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
         run: |
-          # Fails the job (-f) on any non-2xx so a paused/broken project shows up as a red run.
-          # With RLS on, the anon role gets an empty [] back, which still counts as DB activity.
-          curl -sS -f --retry 3 --retry-delay 10 \
-            "$SUPABASE_URL/rest/v1/wrapped_keys?select=user_id&limit=1" \
+          set -euo pipefail
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_ANON_KEY" ]; then
+            echo "::error::Repository secrets VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY are missing"
+            exit 1
+          fi
+          # A real database read through the REST API. With RLS the anon role gets an
+          # empty [] back, which still counts as activity and exposes no data.
+          curl -sS -f -o /dev/null -w "Supabase responded: HTTP %{http_code}\n" \
+            --retry 5 --retry-all-errors --retry-delay 20 --max-time 30 \
+            "${SUPABASE_URL%/}/rest/v1/wrapped_keys?select=user_id&limit=1" \
             -H "apikey: $SUPABASE_ANON_KEY" \
             -H "Authorization: Bearer $SUPABASE_ANON_KEY"
-          echo
-          echo "Supabase keep-alive OK"
+
+      - name: Keep this schedule from being auto-disabled
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/supabase-keepalive.yml/enable"

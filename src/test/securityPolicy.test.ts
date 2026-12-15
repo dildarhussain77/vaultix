@@ -612,6 +612,34 @@ describe('Secrets & configuration', () => {
     expect(wf).toContain('secrets.VITE_SUPABASE_ANON_KEY');
     expect(wf).not.toMatch(/SERVICE_ROLE/i);
   });
+
+  describe('Supabase keep-alive workflow (free plan pauses after 7 days)', () => {
+    const wf = file('/.github/workflows/supabase-keepalive.yml');
+
+    it('runs daily, so even several delayed/skipped GitHub runs stay under the 7-day limit', () => {
+      const cron = wf.match(/cron: '([^']+)'/)?.[1] ?? '';
+      const [, , dayOfMonth, month, dayOfWeek] = cron.split(' ');
+      expect([dayOfMonth, month, dayOfWeek]).toEqual(['*', '*', '*']);
+    });
+
+    it('can also be started by hand', () => {
+      expect(wf).toMatch(/workflow_dispatch:/);
+    });
+
+    it('retries transient failures and fails loudly (so a broken ping is noticed)', () => {
+      expect(wf).toMatch(/curl -sS -f/);
+      expect(wf).toMatch(/--retry 5 --retry-all-errors/);
+      expect(wf).toMatch(/timeout-minutes: \d+/);
+    });
+
+    it('stays enabled via the API (no empty commits, no write access to the code)', () => {
+      expect(wf).toMatch(/gh api -X PUT "repos\/\$\{\{ github\.repository \}\}\/actions\/workflows\/supabase-keepalive\.yml\/enable"/);
+      expect(wf).toMatch(/if: always\(\)/);
+      expect(wf).not.toMatch(/git (commit|push)/);
+      expect(wf).toMatch(/contents: read/);
+      expect(wf).not.toMatch(/contents: write/);
+    });
+  });
 });
 
 // ===========================================================================
